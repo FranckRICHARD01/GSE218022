@@ -1,0 +1,1970 @@
+---
+title: "Analyse FCD - Dataset Chung"
+output:
+  html_notebook:
+    toc: true
+    toc_float: true
+    theme: united
+---
+
+# Setup
+
+Load libraries and functions:
+
+```{r setup, include=FALSE}
+# ==============================================================================
+# MULTIOME ANALYSIS - FOCAL CORTICAL DYSPLASIA (FCD)
+# Based on Chung et al. (2023) nomenclature
+# ==============================================================================
+
+knitr::opts_chunk$set(
+  echo = TRUE,    # Display the code
+  message = TRUE, # Display messages
+  warning = TRUE  # Display warnings
+)
+# Sets the root directory for the entire document
+knitr::opts_knit$set(root.dir = 'epilepsie-essai3')
+
+# Set global options for character strings and display width
+options(stringsAsFactors = FALSE, width = 200)
+
+# --- 1. LOADING PACKAGES ---
+pkgs <- c(
+  # Core single-cell and multiomics packages
+  "Seurat",
+  "Signac",
+  "AUCell",
+  "msigdbr",
+  "TFBSTools",
+  "BSgenome.Hsapiens.UCSC.hg38",
+  "SummarizedExperiment",
+  "Matrix", "dplyr", "ggplot2", "patchwork", "rstatix",
+  "MAST", "edgeR", "fgsea", "ggpubr", "data.table",
+  "pheatmap", "dplyr", "ggplot2",
+  "motifmatchr", "BiocParallel"
+)
+
+# Automatic installation of missing packages
+for (p in pkgs) {
+  if (!requireNamespace(p, quietly = TRUE)) {
+    if (p %in% c("Signac", "chromVAR", "JASPAR2020",
+                 "TFBSTools", "BSgenome.Hsapiens.UCSC.hg38",
+                 "SummarizedExperiment", "motifmatchr", "BiocParallel")) {
+      BiocManager::install(p, ask = FALSE, update = FALSE)
+    } else {
+      install.packages(p, repos = "https://cloud.r-project.org")
+    }
+  }
+  suppressPackageStartupMessages(library(p, character.only = TRUE))
+}
+
+# Azimuth dependency installation (for reference-based mapping)
+if (!requireNamespace("remotes", quietly = TRUE)) {
+  install.packages("remotes")
+}
+if (!requireNamespace("SeuratData", quietly = TRUE)) {
+  remotes::install_github("satijalab/seurat-data")
+}
+
+library(SeuratData)
+
+# The number of cores is defined here
+register(MulticoreParam(workers = 8))
+```
+
+# Load data
+
+```{r, message=TRUE}
+
+# SETTINGS AND DATA LOADING ---
+multiome_file <- "GSE218022"
+out_dir  <- "analysis_results"
+
+# Create output directory structure
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+dir.create(file.path(out_dir, "plots"), showWarnings = FALSE)
+dir.create(file.path(out_dir, "tables"), showWarnings = FALSE)
+
+if (!file.exists(multiome_file)) stop("Seurat file not found : ", multiome_file)
+
+print("Loading Multiome object...")
+gex <- Read10X(multiome_file, gene.column = 1)
+
+# Create Seurat object directly from the count matrix
+seurat_obj <- CreateSeuratObject(counts = gex, 
+                                 project = "GSE218022", 
+                                 min.cells = 3, 
+                                 min.features = 200)
+
+# 1. Read metadata file (skipping the second header row "TYPE")
+metadata <- read.csv("GSE218022/GSE218022_metadata.csv.gz", row.names = 1)[-1, ]
+
+# 2. Integrate metadata into the Seurat object
+# Seurat automatically matches cell barcodes
+seurat_obj <- AddMetaData(object = seurat_obj, metadata = metadata)
+
+# 3. Verify metadata columns integration
+head(seurat_obj@meta.data)
+
+seurat_obj$cell_type_paper <- seurat_obj$cell_type_detail
+
+rm(gex)
+
+```
+
+The GSE218022 dataset comprises 33,206 nuclei from five patients with cortical developmental malformations (CDM) — one FCD, two HME (hemimegalencephaly) and two TSC (tuberous sclerosis complex) — compared with control brains. These conditions all share hyperactivation of the mTOR pathway, but with distinct degrees and mechanisms: somatic mutations in PIK3CA in HME, germline mutations in TSC1/TSC2 in TSC, and low-allelic-frequency somatic mutations in FCD.
+
+# QUALITY CONTROL AND FILTERING
+
+```{r, message=TRUE}
+# Convert critical columns to numerical values
+seurat_obj$nCount_RNA <- as.numeric(as.character(seurat_obj$nCount_RNA))
+seurat_obj$nFeature_RNA <- as.numeric(as.character(seurat_obj$nFeature_RNA))
+
+# Delete cells containing NA values after conversion
+seurat_obj <- subset(seurat_obj, subset = nCount_RNA > 0)
+
+# --- Preparation & Cleaning ---
+DefaultAssay(seurat_obj) <- "RNA"
+seurat_obj$percent.mt <- as.numeric(as.character(seurat_obj$percent_mt))
+
+# QC visualization (Violin Plots)
+violin <- VlnPlot(seurat_obj, features = c("nFeature_RNA", "nCount_RNA", "percent.mt"), ncol = 3)
+
+ggsave(file.path(out_dir, "plots", "violins.png"), 
+       violin,
+       width = 20, height = 8
+)
+
+violin
+
+# Filtering
+seurat_obj <- subset(seurat_obj, 
+                     subset = nFeature_RNA > 500 & 
+                              nFeature_RNA < 6000 & 
+                              percent.mt < 10)
+
+# --- SCT Normalization ---
+options(future.globals.maxSize = 4000 * 1024^2)
+
+seurat_obj <- SCTransform(seurat_obj, 
+                          vars.to.regress = "percent.mt", 
+                          assay = "RNA",
+                          new.assay.name = "SCT",
+                          verbose = FALSE)
+
+# --- Dimension Reduction & Integration ---
+# 1. PCA on the SCT dataset
+seurat_obj <- RunPCA(seurat_obj, assay = "SCT", verbose = FALSE)
+
+# 2. Harmony Integration (Fix for the “orig.ident” batch)
+library(harmony)
+seurat_obj <- RunHarmony(
+  object = seurat_obj,
+  group.by.vars = "donor_id",
+  reduction = "pca",
+  project.dim = FALSE,
+  verbose = TRUE,
+  reduction.save = "harmony"
+)
+
+# Use the paper's labels
+seurat_obj$final_annotation <- seurat_obj$cell_type_paper
+
+# Checks for the presence of dysplastic clusters (-L)
+table(seurat_obj$final_annotation)
+
+# Calculate UMAP and clusters based on HARMONY (rather than PCA)
+seurat_obj <- FindNeighbors(seurat_obj, dims = 1:50, reduction = "harmony")
+seurat_obj <- FindClusters(seurat_obj, resolution = 0.27)
+seurat_obj <- RunUMAP(seurat_obj, 
+                      dims = 1:50, 
+                      reduction = "harmony", 
+                      reduction.name = "umap_harmony")
+
+# Comparaison: Clusters vs. Paper Annotations
+p1 <- DimPlot(seurat_obj, reduction = "umap_harmony", group.by = "seurat_clusters", label = TRUE) + 
+      ggtitle("Calculated clusters (Louvain)")
+
+p2 <- DimPlot(seurat_obj, reduction = "umap_harmony", group.by = "cell_type_paper", label = TRUE) + 
+      ggtitle("Cell types (Chung et al.)")
+
+ggsave(file.path(out_dir, "plots", "classes.png"),
+       p1,
+       width = 10, height = 8
+)
+
+ggsave(file.path(out_dir, "plots", "umap_raw.png"),
+       p2,
+       width = 10, height = 8
+)
+
+p1 
+p2
+
+# Define key marker genes from Figure 4 of the article
+markers_to_plot <- c("SLC17A7", "SATB2",  # Excitatory Neurons
+                     "GAD1", "GAD2",      # Inhibitory Neurons
+                     "AQP4", "GFAP",      # Astrocytes
+                     "PLP1", "MOBP",      # Oligodendrocytes
+                     "VCAN", "PDGFRA",    # OPCs
+                     "CD74", "C1QA")      # Microglia
+
+# Run Azimuth for automated annotation based on Human Cortex reference
+#print("--- Azimuth Annotation (Human Cortex) ---")
+#seurat_obj <- RunAzimuth(seurat_obj, reference = "humancortexref")
+
+# Explicitly detect and list available dimensional reductions
+available_reductions <- Reductions(seurat_obj)
+cat("Available reductions: ", paste(Reductions(seurat_obj), collapse = ", "))
+
+umap_name <- "umap_harmony"
+DefaultAssay(seurat_obj) <- "RNA"
+
+# Check whether the donors mix well
+p_donor <- DimPlot(seurat_obj, reduction = "umap_harmony", group.by = "donor_id") + 
+  ggtitle("Distribution by donor")
+
+ggsave(file.path(out_dir, "plots", "umap_by_donor.png"), p_donor, width = 10, height = 8)
+
+p_donor
+
+# Calculating the proportion of donors by cell type
+dist_data <- as.data.frame(table(seurat_obj$cell_type_paper, seurat_obj$donor_id))
+colnames(dist_data) <- c("CellType", "Donor", "Count")
+
+# Creating the chart
+p_bar <- ggplot(dist_data, aes(x = CellType, y = Count, fill = Donor)) +
+  geom_bar(stat = "identity", position = "fill") +
+  theme_minimal() +
+  RotatedAxis() +
+  ylab("Cell proportion") +
+  ggtitle("Cell type composition by donor")
+
+ggsave(file.path(out_dir, "plots", "donor_composition_bar.png"), p_bar, width = 12, height = 7)
+
+p_bar
+
+
+# --- STATISTICS AND EXPORTS ---
+# Cell count table per type
+cell_counts <- as.data.frame(table(seurat_obj$cell_type_paper))
+write.csv(cell_counts, file.path(out_dir, "tables/cell_type_distribution.csv"))
+
+# Contingence table: Mapping clusters to cell labels
+correspondance <- table(seurat_obj$seurat_clusters, seurat_obj$cell_type_paper)
+print(correspondance)
+
+# Heatmap visualization of the mapping
+heatmap <- pheatmap(log1p(correspondance), main = "Clusters vs. Ontology Correspondence")
+
+ggsave(file.path(out_dir, "plots", "heatmap.png"), 
+       heatmap, width = 6, height = 10, bg = "white")
+
+heatmap
+
+# --- DIFFERENTIAL EXPRESSION AND MARKERS ---
+# Use SCT assay for downstream analysis
+DefaultAssay(seurat_obj) <- "SCT"
+
+# FeaturePlot for major cell type markers
+markers <- FeaturePlot(seurat_obj, 
+                        features = c("SLC17A7", "GAD1", "PVALB", "GFAP"), 
+                        ncol = 2)
+
+ggsave(file.path(out_dir, "plots", "main_markers.png"), 
+       markers, width = 18, height = 12)
+
+markers
+
+# 1. Compute markers for each cluster (Cluster-specific signatures)
+markers <- FindAllMarkers(seurat_obj, 
+                          only.pos = TRUE, 
+                          min.pct = 0.25, 
+                          logfc.threshold = 0.25)
+
+# 2. Extract Top 5 markers per cluster for clarity
+top5_markers <- markers %>%
+  group_by(cluster) %>%
+  slice_max(n = 5, order_by = avg_log2FC)
+
+# 3. Export marker table for analysis
+write.csv(top5_markers, file.path(out_dir, "tables", "top5_markers_per_cluster.csv"))
+
+seurat_obj <- ScaleData(seurat_obj, features = top5_markers$gene)
+
+# 4. Marker Heatmap (Standard publication-ready visualization)
+heat2 <- DoHeatmap(seurat_obj, features = top5_markers$gene) + NoLegend()
+
+ggsave(file.path(out_dir, "plots", "Marker_Heatmap.png"), 
+       heat2, width = 18, height = 12)
+
+heat2
+
+```
+
+```{r}
+# ==============================================================================
+# PREPARATION: Check and create the “condition” column
+# ==============================================================================
+
+# Display all available columns to choose the right one
+print("Columns available in the metadata:")
+print(colnames(seurat_obj@meta.data))
+
+# Check for unique donor_id values to define the conditions
+print(table(seurat_obj$donor_id))
+
+# Create the “condition” column based on donor_id
+# Adjust the patterns to match the actual names in your object
+seurat_obj$condition <- dplyr::case_when(
+  grepl("CTRL|ctrl|Control|control|Ctl", seurat_obj$donor_id) ~ "CTRL",
+  grepl("FCD|fcd",  seurat_obj$donor_id) ~ "FCD",
+  grepl("HME|hme",  seurat_obj$donor_id) ~ "HME",
+  grepl("TSC|tsc",  seurat_obj$donor_id) ~ "TSC",
+  TRUE ~ "Unknown"
+)
+
+print(table(seurat_obj$condition))
+
+# Remove cells with no assigned condition
+seurat_obj <- subset(seurat_obj, subset = condition != "Unknown")
+```
+
+# mTOR
+
+```{r, message=TRUE}
+# Based on Chung et al. (2023): mTOR is one of 8 recurrent genes
+# The mTOR pathway is enriched in FCD type IIA/IIB and HME (Fig. 2, Fig. 4)
+
+DefaultAssay(seurat_obj) <- "RNA"
+
+if (!is.null(DefaultAssay(seurat_obj))) {
+  if (!"data" %in% names(seurat_obj[["RNA"]]@layers)) { 
+    seurat_obj <- NormalizeData(seurat_obj, verbose = FALSE)
+  }
+}
+
+# MTOR expression by cell type (FeaturePlot + VlnPlot)
+p_mtor_feature <- FeaturePlot(
+  seurat_obj,
+  features = "MTOR",
+  reduction = "umap_harmony",
+  order = TRUE
+) + ggtitle("MTOR expression (snRNA-seq)")
+
+p_mtor_vln <- VlnPlot(
+  seurat_obj,
+  features = "MTOR",
+  group.by = "cell_type_paper",
+  pt.size = 0
+) + 
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  ggtitle("MTOR by cell type")
+
+ggsave(file.path(out_dir, "plots", "MTOR_featureplot.png"), p_mtor_feature, width = 8, height = 7)
+ggsave(file.path(out_dir, "plots", "MTOR_vlnplot.png"), p_mtor_vln, width = 14, height = 6, bg = "white")
+
+p_mtor_feature
+p_mtor_vln
+
+# mTOR pathway genes identified in the article (Fig. 2, Cluster 1)
+# Chung et al.: MTOR, PIK3CA, AKT3, TSC2, RHEB, NPRL3, RRAGA, KLHL22,
+#                PPP2R5D, PIK3R3, EIF4G1, MAPK9, FGFR2, BRAF, NF1, KRAS
+mtor_genes <- c("MTOR", "PIK3CA", "AKT3", "TSC2", "RHEB", "NPRL3",
+                "RRAGA", "KLHL22", "PPP2R5D", "PIK3R3", "EIF4G1",
+                "MAPK9", "FGFR2", "BRAF", "NF1", "KRAS")
+
+# Filtrer les gènes réellement présents dans l'objet
+mtor_genes_present <- mtor_genes[mtor_genes %in% rownames(seurat_obj)]
+
+texte_genes <- paste0("mTOR genes present (", length(mtor_genes_present), ") : ", 
+                      paste(mtor_genes_present, collapse = ", "))
+
+print(texte_genes)
+
+# mTOR pathway score using AUCell
+# Recommended by the authors (snRNA-seq on 33,206 nuclei)
+library(AUCell)
+
+# Prepare the expression matrix
+expr_matrix <- GetAssayData(seurat_obj, assay = "RNA", layer = "counts")
+
+# Building the AUCell Rankings
+cell_rankings <- AUCell_buildRankings(
+  expr_matrix,
+  plotStats = FALSE
+)
+
+# Calculate the AUC score for the mTOR signature
+gene_sets <- list(mTOR_pathway = mtor_genes_present)
+aucell_scores <- AUCell_calcAUC(gene_sets, cell_rankings, aucMaxRank = nrow(cell_rankings) * 0.05)
+
+# Integrate the score into the Seurat object
+seurat_obj$AUC_mTOR <- as.numeric(getAUC(aucell_scores)["mTOR_pathway", ])
+
+# Visualizing the mTOR score
+p_auc_mtor <- FeaturePlot(
+  seurat_obj,
+  features = "AUC_mTOR",
+  reduction = "umap_harmony",
+  order = TRUE,
+  cols = c("lightgrey", "red")
+) + ggtitle("AUCell Score - mTOR Pathway (Chung et al., Cluster 1)")
+
+p_auc_vln <- VlnPlot(
+  seurat_obj,
+  features = "AUC_mTOR",
+  group.by = "cell_type_paper",
+  pt.size = 0
+) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  ggtitle("mTOR score by cell type")
+
+# mTOR analysis focused on dysplastic cells
+seurat_dysp <- subset(seurat_obj, 
+  subset = cell_type_paper %in% c("ExN-L1", "ExN-L2", "Ast-L1", "Ast-L2", "Ast-L3"))
+
+p_auc_vln_dysp <-VlnPlot(seurat_dysp, features = "AUC_mTOR", 
+        group.by = "condition", pt.size = 0) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  ggtitle("mTOR score by condition for dysplastic cells.")
+
+
+ggsave(file.path(out_dir, "plots", "AUC_mTOR_featureplot.png"), p_auc_mtor, width = 8, height = 7)
+ggsave(file.path(out_dir, "plots", "AUC_mTOR_vlnplot.png"), p_auc_vln, width = 14, height = 6, bg = "white")
+ggsave(file.path(out_dir, "plots", "AUC_mTOR_vlnplot_dysp.png"), p_auc_vln_dysp, width = 14, height = 6, bg = "white")
+
+p_auc_mtor
+p_auc_vln
+p_auc_vln_dysp
+
+# Comparison of mTOR scores across conditions (CTRL vs. FCD vs. HME vs. TSC)
+# Reflects the logic presented in Fig. 4a of the article
+if ("condition" %in% colnames(seurat_obj@meta.data) | 
+    "donor_id" %in% colnames(seurat_obj@meta.data)) {
+  
+  group_var <- ifelse("condition" %in% colnames(seurat_obj@meta.data), 
+                      "condition", "donor_id")
+  
+}
+
+# Dot plot of the main mTOR genes by cell type
+dot_mtor <- DotPlot(
+  seurat_obj,
+  features = mtor_genes_present,
+  group.by = "cell_type_paper"
+) +
+  RotatedAxis() +
+  ggtitle("mTOR gene expression (Chung et al., Cluster 1) by cell type")
+
+ggsave(file.path(out_dir, "plots", "dotplot_mTOR_genes.png"), 
+       dot_mtor, width = 16, height = 7, bg = "white")
+
+dot_mtor
+```
+
+```{r, message=TRUE}
+# ANALYSIS OF THE CNR1 GENE AND THE ENDOCANNABINOID PATHWAY ---
+# CNR1 (CB1 cannabinoid receptor) modulates neuronal excitability
+# Relevant in the context of FCD/refractory epilepsy
+# Not mutated in Chung et al. but linked to the “synapse” and “mTOR” clusters (Fig. 2)
+
+DefaultAssay(seurat_obj) <- "RNA"
+
+# Expression of CNR1 alone (FeaturePlot + VlnPlot)
+p_cnr1_feature <- FeaturePlot(
+  seurat_obj,
+  features = "CNR1",
+  reduction = "umap_harmony",
+  order = TRUE
+) + ggtitle("CNR1 expression (snRNA-seq)")
+
+p_cnr1_vln <- VlnPlot(
+  seurat_obj,
+  features = "CNR1",
+  group.by = "cell_type_paper",
+  pt.size = 0
+) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  ggtitle("CNR1 by cell type")
+
+ggsave(file.path(out_dir, "plots", "CNR1_featureplot.png"), p_cnr1_feature, width = 8, height = 7)
+ggsave(file.path(out_dir, "plots", "CNR1_vlnplot.png"), p_cnr1_vln, width = 14, height = 6, bg = "white")
+
+p_cnr1_feature
+p_cnr1_vln
+
+# Comprehensive overview of the endocannabinoid system
+# CB1/CB2 receptors, enzymes involved in endocannabinoid synthesis and degradation
+cnr1_genes <- c(
+  # Receptors
+  "CNR1", "CNR2", "GPR55", "GPR18", "TRPV1",
+  # Synthesis of endocannabinoids (eCBs)
+  "DAGLA", "DAGLB",   # Synthesis of 2-AG
+  "NAPEPLD",          # Synthesis of AEA (anandamide)
+  # Dégradation des eCB
+  "MGLL",             # degradation of 2-AG
+  "FAAH",             # Deterioration of the AEA
+  # Transporters / associated proteins
+  "ABHD6", "ABHD12",
+  # Synaptic interactors (link to Cluster 3 in Chung et al.)
+  "NRXN1", "NRXN3",
+  # GABAergic modulation (link to inhibitory neurons)
+  "GAD1", "GAD2"
+)
+
+# Filter the genes present in the object
+cnr1_genes_present <- cnr1_genes[cnr1_genes %in% rownames(seurat_obj)]
+# Displaying present genes
+print(paste0("CNR1 pathway genes present : ", paste(cnr1_genes_present, collapse = ", ")))
+
+# Displaying missing genes
+print(paste0("Missing genes : ", paste(cnr1_genes[!cnr1_genes %in% rownames(seurat_obj)], collapse = ", ")))
+
+# AUCell score for the CNR1 pathway
+gene_sets_cnr1 <- list(CNR1_pathway = cnr1_genes_present)
+
+aucell_scores_cnr1 <- AUCell_calcAUC(
+  gene_sets_cnr1, 
+  cell_rankings, 
+  aucMaxRank = nrow(cell_rankings) * 0.05
+)
+
+# 1. Targeted extraction
+cnr1_auc_raw <- getAUC(aucell_scores_cnr1)["CNR1_pathway", , drop = FALSE]
+
+# 2. Strict alignment (prevents silent misalignments)
+cnr1_aligned <- cnr1_auc_raw[, colnames(seurat_obj), drop = FALSE]
+
+# 3. Injection in Seurat
+seurat_obj$AUC_CNR1 <- as.numeric(cnr1_aligned)
+
+# Viewing the CNR1 score
+p_auc_cnr1 <- FeaturePlot(
+  seurat_obj,
+  features = "AUC_CNR1",
+  reduction = "umap_harmony",
+  order = TRUE,
+  cols = c("lightgrey", "darkgreen")
+) + ggtitle("AUCell Score - Endocannabinoid System (CNR1)")
+
+p_auc_cnr1_vln <- VlnPlot(
+  seurat_obj,
+  features = "AUC_CNR1",
+  group.by = "cell_type_paper",
+  pt.size = 0
+) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  ggtitle("CNR1 score by cell type")
+
+ggsave(file.path(out_dir, "plots", "AUC_CNR1_featureplot.png"), p_auc_cnr1, width = 8, height = 7)
+ggsave(file.path(out_dir, "plots", "AUC_CNR1_vlnplot.png"), p_auc_cnr1_vln, width = 14, height = 6, bg = "white")
+
+p_auc_cnr1
+p_auc_cnr1_vln
+
+# CNR1 Comparison Across Conditions (CTRL vs. FCD vs. HME vs. TSC)
+if (exists("group_var")) {
+  p_cnr1_cond <- VlnPlot(
+    seurat_obj,
+    features = "AUC_CNR1",
+    group.by = group_var,
+    pt.size = 0
+  ) +
+    ggtitle(paste("CNR1 score by", group_var)) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+  
+  ggsave(file.path(out_dir, "plots", "AUC_CNR1_by_condition.png"),
+         p_cnr1_cond, width = 10, height = 6, bg = "white")
+  
+  p_cnr1_cond
+}
+
+# Dot plot of CNR1 genes by cell type
+dot_cnr1 <- DotPlot(
+  seurat_obj,
+  features = cnr1_genes_present,
+  group.by = "cell_type_paper"
+) +
+  RotatedAxis() +
+  ggtitle("Gene expression in the CNR1 pathway by cell type")
+
+ggsave(file.path(out_dir, "plots", "dotplot_CNR1_genes.png"),
+       dot_cnr1, width = 16, height = 7, bg = "white")
+
+dot_cnr1
+
+
+```
+
+```{r}
+# 1. Creating a dataframe
+df_scores <- data.frame(
+  AUC_mTOR = seurat_obj$AUC_mTOR,
+  AUC_CNR1 = seurat_obj$AUC_CNR1,
+  cell_type = seurat_obj$cell_type_paper
+)
+
+# 2. FILTERING: Only the neurons (ExN and InN) are kept
+# The regex “^Ex|^In” means “starts with Ex OR starts with In”
+df_neurons <- df_scores %>%
+  filter(grepl("^Ex|^In", cell_type))
+
+# 3. Visualization on the neural subset
+p_scatter_neuronal <- ggplot(df_neurons, aes(x = AUC_mTOR, y = AUC_CNR1, color = cell_type)) +
+  geom_point(alpha = 0.4, size = 0.6) + # Légèrement plus gros pour la lisibilité
+  geom_smooth(method = "lm", se = FALSE, color = "black", linewidth = 0.8) +
+  theme_minimal() +
+  labs(
+    title = "Correlation Between mTOR and CNR1: Neuronal Subpopulations",
+    subtitle = "ExN (Excitors) and InN (Inhibitors) | Chung et al. (2023)",
+    x = "Score AUCell - mTOR",
+    y = "Score AUCell - CNR1"
+  ) +
+  theme(legend.position = "right")
+
+# Sauvegarde
+ggsave(file.path(out_dir, "plots", "scatter_neuronal_mTOR_vs_CNR1.png"),
+       p_scatter_neuronal, width = 10, height = 7, bg = "white")
+
+p_scatter_neuronal
+
+```
+
+```{r}
+
+expr_data <- GetAssayData(seurat_obj, layer = "data")
+
+# Verify that the genes are present in the object
+genes_present <- intersect(c("NRXN1", "NRXN2", "NRXN3"), rownames(expr_data))
+if(length(genes_present) == 0) stop("None of the NRXN genes were found in the object.")
+
+# Filter cells that express at least one of these genes (threshold > 0 in normalized data)
+cells_nrxn <- colnames(seurat_obj)[rowSums(expr_data[genes_present, ] > 0.5) > 0]
+is_nrxn_real   <- cells_nrxn > 0.5
+
+cat("🔍 Number of nuclei expressing NRXN1/2/3 :", length(cells_nrxn), "\n")
+
+# Build the dataframe for the plot
+df_nrxn <- data.frame(
+  AUC_mTOR = seurat_obj$AUC_mTOR[cells_nrxn],
+  AUC_CNR1 = seurat_obj$AUC_CNR1[cells_nrxn],
+  cell_type = seurat_obj$cell_type_paper[cells_nrxn]
+)
+
+# Targeted visualization
+p_scatter_nrxn <- ggplot(df_nrxn, aes(x = AUC_mTOR, y = AUC_CNR1, color = cell_type)) +
+  geom_point(alpha = 0.5, size = 0.8) +
+  geom_smooth(method = "lm", se = FALSE, color = "black", linewidth = 0.8) +
+  theme_minimal() +
+  labs(
+    title = "Correlation between mTOR and CNR1: Cells expressing NRXN1/2/3",
+    subtitle = "Expression threshold > 0.5 (slot ‘data’) | Chung et al. (2023)",
+    x = "Score AUCell - mTOR",
+    y = "Score AUCell - CNR1"
+  ) +
+  theme(legend.position = "right")
+
+ggsave(file.path(out_dir, "plots", "scatter_nrxn_mTOR_vs_CNR1.png"), 
+       p_scatter_nrxn, width = 10, height = 7, bg = "white")
+
+p_scatter_nrxn
+
+```
+
+```{r}
+
+# 1. Extract the normalized expression (Seurat v5)
+expr_data <- GetAssayData(seurat_obj, layer = "data")
+
+# Verify that the genes are present in the object
+genes_present <- intersect(c("NRXN1", "NRXN2", "NRXN3"), rownames(expr_data))
+if(length(genes_present) == 0) stop("None of the NRXN genes were found.")
+
+threshold <- 0.5 
+
+all_cells <- colnames(seurat_obj)
+
+# Calculating the NRXN expression score for each cell
+nrxn_score <- rowSums(expr_data[genes_present, ])
+
+# Combined filters: 
+# 1. Cell expressing NRXN > threshold (true signal)
+# 2. Cell of type ExN or InN (neurons only)
+is_nrxn_real   <- nrxn_score > threshold
+is_neuron      <- grepl("^Ex|^In", seurat_obj$cell_type_paper)
+
+cells_final <- all_cells[is_nrxn_real & is_neuron]
+
+cat("Number of nuclei (NRXN + ExN/InN with strict threshold) :", length(cells_final), "\n")
+
+# 3. Build the dataframe for the plot
+df_plot <- data.frame(
+  AUC_mTOR = seurat_obj$AUC_mTOR[cells_final],
+  AUC_CNR1 = seurat_obj$AUC_CNR1[cells_final],
+  cell_type = seurat_obj$cell_type_paper[cells_final]
+)
+
+# 4. Targeted visualization
+p_scatter_nrxn_neuronal <- ggplot(df_plot, aes(x = AUC_mTOR, y = AUC_CNR1, color = cell_type)) +
+  geom_point(alpha = 0.5, size = 0.8) +
+  geom_smooth(method = "lm", se = FALSE, color = "black", linewidth = 0.8) +
+  theme_minimal() +
+  labs(
+    title = "Correlation between mTOR and CNR1: Neurons expressing NRXN (Threshold > 0.5)",
+    subtitle = "Strict filter: ExN/InN + significant NRXN expression | Chung et al. (2023)",
+    x = "Score AUCell - mTOR",
+    y = "Score AUCell - CNR1"
+  ) +
+  theme(legend.position = "right")
+
+ggsave(file.path(out_dir, "plots", "scatter_nrxn_strict_mTOR_vs_CNR1.png"), 
+       p_scatter_nrxn_neuronal, width = 10, height = 7, bg = "white")
+
+p_scatter_nrxn_neuronal
+
+```
+
+# Differential analysis between conditions:
+
+```{r, message=TRUE}
+# DIFFERENTIAL ANALYSIS BETWEEN CONDITIONS ---
+# Based on Chung et al., Fig. 4 and Extended Data Fig. 10
+# Conditions: CTRL vs. FCD vs. HME vs. TSC
+
+
+
+# ==============================================================================
+# OVERALL VISUALIZATION BY CONDITION
+# Reproduced from Fig. 6b in Chung et al. (UMAP split by condition)
+# ==============================================================================
+
+DefaultAssay(seurat_obj) <- "RNA"
+
+# UMAP split by condition
+p_split <- DimPlot(
+  seurat_obj,
+  reduction = "umap_harmony",
+  group.by  = "cell_type_paper",
+  split.by  = "condition",
+  label     = FALSE,
+  raster    = FALSE
+) + ggtitle("Cellular distribution by condition (see Fig. 6b)")
+
+ggsave(file.path(out_dir, "plots", "umap_split_condition.png"),
+       p_split, width = 20, height = 6, bg = "white")
+p_split
+
+# Proportions of cell types by condition (similar to Fig. 6c)
+prop_data <- as.data.frame(
+  prop.table(table(seurat_obj$cell_type_paper, seurat_obj$condition), margin = 2)
+)
+colnames(prop_data) <- c("CellType", "Condition", "Proportion")
+
+p_prop <- ggplot(prop_data, aes(x = Condition, y = Proportion, fill = CellType)) +
+  geom_bar(stat = "identity") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  ggtitle("Proportions of cell types by condition (similar to Fig. 6c)") +
+  scale_fill_viridis_d(option = "turbo")
+
+ggsave(file.path(out_dir, "plots", "proportions_by_condition.png"),
+       p_prop, width = 10, height = 7, bg = "white")
+p_prop
+
+# ==============================================================================
+# PSEUDOBULK DIFFERENTIAL ANALYSIS
+# Recommended method for snRNA-seq (Muscat/edgeR)
+# Reproduces Extended Data Fig. 10a from Chung et al.
+# ==============================================================================
+
+library(edgeR)
+
+# Create a unique identifier: condition + cell type (for pseudobulk)
+seurat_obj$pseudo_id <- paste(seurat_obj$condition, 
+                               seurat_obj$donor_id,
+                               sep = "_")
+
+# Pseudobulk function: aggregates counts by pseudo_id
+run_pseudobulk_DEG <- function(seurat_obj,
+                                cell_type_col = "cell_type_paper",
+                                condition_col  = "condition",
+                                group1         = "CTRL",
+                                group2         = "HME",
+                                cell_type_use  = NULL,
+                                min_cells      = 10) {
+  
+  cat("\n=== Pseudobulk DEG : ", group2, " vs ", group1,
+          " | Type cellulaire : ", ifelse(is.null(cell_type_use), "Tous", cell_type_use), " ===")
+  
+  # Selecting the relevant cells
+  cells_keep <- seurat_obj$condition %in% c(group1, group2)
+  if (!is.null(cell_type_use)) {
+    cells_keep <- cells_keep & (seurat_obj[[cell_type_col]][,1] == cell_type_use)
+  }
+  
+  sub_obj <- subset(seurat_obj, cells = colnames(seurat_obj)[cells_keep])
+  
+  if (ncol(sub_obj) < min_cells) {
+    cat("Not enough cells (", ncol(sub_obj), "). Ignored.")
+    return(NULL)
+  }
+  
+  # Aggregate counts by donor (pseudobulk)
+  sub_obj$sample_id <- paste(sub_obj[[condition_col]][,1], sub_obj$donor_id, sep = "_")
+  
+  counts_agg <- AggregateExpression(
+    sub_obj,
+    assays       = "RNA",
+    group.by     = "sample_id",
+    return.seurat = FALSE
+  )$RNA
+  
+  # Pseudo-sample metadata
+  sample_meta <- data.frame(
+    sample_id = colnames(counts_agg),
+    condition = ifelse(grepl(group1, colnames(counts_agg)), group1, group2),
+    stringsAsFactors = FALSE
+  )
+  
+  # edgeR Analysis
+  dge <- DGEList(counts = counts_agg, group = sample_meta$condition)
+
+  cat("\n--- METADATA VERIFICATION ---")
+  print(sample_meta)
+
+  design <- model.matrix(~ condition, data = sample_meta)
+  cat("\nDesign Matrix (0=CTRL, 1=HME):\n")
+  print(design)
+
+  dge <- filterByExpr(dge)
+  dge <- calcNormFactors(dge)
+
+  cat("\n--- VERIFICATION STANDARDIZATION ---")
+  print(dge$samples$norm.factors)
+  
+  design <- model.matrix(~ condition, data = sample_meta)
+  dge    <- estimateDisp(dge, design)
+  fit    <- glmQLFit(dge, design)
+  qlf    <- glmQLFTest(fit, coef = 2)
+  
+  results <- topTags(qlf, n = Inf)$table
+
+  top_degs <- head(topTags(qlf, n=10)$table)
+  print(top_degs)
+  results$gene      <- rownames(results)
+  results$comparison <- paste0(group2, "_vs_", group1)
+  results$cell_type  <- ifelse(is.null(cell_type_use), "All", cell_type_use)
+  
+  return(results)
+}
+
+# Reproduced from Extended Data Fig. 10a: HME vs. CTRL, TSC vs. CTRL, FCD vs. CTRL
+# ==============================================================================
+# run_pseudobulk_DEG
+# Handles: 1 donor per condition? Wilcoxon
+#          2 donors per condition? DESeq2 without variance estimation
+#          3+ donors per condition? edgeR (original method)
+# ==============================================================================
+
+run_pseudobulk_DEG <- function(seurat_obj,
+                                cell_type_col  = "cell_type_paper",
+                                condition_col  = "condition",
+                                group1         = "CTRL",
+                                group2         = "HME",
+                                cell_type_use  = NULL,
+                                min_cells      = 10) {
+  
+  cat("\n=== Pseudobulk DEG : ", group2, " vs ", group1,
+          " | Type : ", ifelse(is.null(cell_type_use), "Tous", cell_type_use), " ===")
+  
+  # --- Selecting Cells ---
+  cells_keep <- seurat_obj[[condition_col]][, 1] %in% c(group1, group2)
+  if (!is.null(cell_type_use)) {
+    cells_keep <- cells_keep & (seurat_obj[[cell_type_col]][, 1] == cell_type_use)
+  }
+  
+  sub_obj <- subset(seurat_obj, cells = colnames(seurat_obj)[cells_keep])
+  
+  if (ncol(sub_obj) < min_cells) {
+    cat("  ? Pas assez de cellules (", ncol(sub_obj), "). Ignoré.")
+    return(NULL)
+  }
+  
+  # --- Create the pseudobulk ID by donor ---
+  sub_obj$sample_id <- paste(sub_obj[[condition_col]][, 1],
+                              sub_obj$donor_id, sep = "_")
+  
+  # --- Aggregate the counts ---
+  counts_agg <- AggregateExpression(
+    sub_obj,
+    assays        = "RNA",
+    group.by      = "sample_id",
+    return.seurat = FALSE
+  )$RNA
+
+  cat("\n--- MATRIX VERIFICATION ---")
+  cat("Dimensions (Genes x Samples) :", dim(counts_agg), "\n")
+  cat("Number of samples (pseudo-donors):", ncol(counts_agg), "\n")
+  
+  # Check that the counts are not all 0 or infinitely large
+  cat("Sum of counts per sample (order of magnitude):\n")
+  print(colSums(counts_agg)) 
+  
+  # Pseudo-sample metadata
+  sample_meta <- data.frame(
+    sample_id = colnames(counts_agg),
+    condition = sub("[-_].*$", "", colnames(counts_agg)),
+    stringsAsFactors = FALSE
+  )
+  
+  n_g1 <- sum(sample_meta$condition == group1)
+  n_g2 <- sum(sample_meta$condition == group2)
+  cat("  Replicants : ", group1, " = ", n_g1, " | ", group2, " = ", n_g2)
+  
+  # ===========================================================================
+  # CASE 1: 1 replicate per condition? Wilcoxon test, cell by cell
+  # ===========================================================================
+  if (n_g1 < 2 | n_g2 < 2) {
+    
+    cat("  ? Method: Wilcoxon (FindMarkers)? Not enough replicates for pseudobulking")
+    
+    Idents(sub_obj) <- sub_obj[[condition_col]][, 1]
+    
+    results <- tryCatch({
+      FindMarkers(
+        sub_obj,
+        ident.1         = group2,
+        ident.2         = group1,
+        test.use        = "wilcox",
+        min.pct         = 0.10,
+        logfc.threshold = 0.1,
+        assay           = "RNA"
+      )
+    }, error = function(e) {
+      cat("  ? FindMarkers échoué : ", e$message)
+      return(NULL)
+    })
+    
+    if (is.null(results)) return(NULL)
+    
+    results$gene       <- rownames(results)
+    results$logFC      <- results$avg_log2FC
+    results$FDR        <- results$p_val_adj
+    results$comparison <- paste0(group2, "_vs_", group1)
+    results$cell_type  <- ifelse(is.null(cell_type_use), "All", cell_type_use)
+    results$method     <- "Wilcoxon"
+
+    return(results[, c("gene", "avg_log2FC", "pct.1", "pct.2", 
+                   "logFC", "FDR", "comparison", "cell_type", "method")])
+  }
+  
+  # ===========================================================================
+  # CASE 2: 2 replicates? edgeR exactTest (no GLM
+  # ===========================================================================
+  if (n_g1 == 2 | n_g2 == 2) {
+    
+    print("  ? Method: edgeR exactTest (2 replicates per group)")
+    
+    results <- tryCatch({
+
+      cat("\n--- METADATA VERIFICATION ---")
+      print(sample_meta)
+      
+      design <- model.matrix(~ condition, data = sample_meta)
+      cat("\nDesign Matrix (0=CTRL, 1=HME):\n")
+      print(design)
+      
+      dge <- DGEList(counts = counts_agg,
+                     group  = sample_meta$condition)
+      
+      # Filter low-expression genes
+      keep <- filterByExpr(dge, min.count = 5)
+      dge  <- dge[keep, ]
+      dge  <- calcNormFactors(dge)
+      
+
+      cat("\n--- VERIFICATION STANDARDIZATION ---")
+      print(dge$samples$norm.factors)
+      
+      # Estimation of the common variance (robust with few replicates)
+      dge <- estimateCommonDisp(dge)
+
+      cat("\n--- DISPERSION CHECK ---")
+      cat("Estimated common dispersion value :", dge$common.dispersion, "\n")
+      
+      # Test exact
+      et  <- exactTest(dge, pair = c(group1, group2))
+      res <- topTags(et, n = Inf)$table
+
+      top_degs <- head(topTags(et, n=10)$table) 
+      print(top_degs)
+
+      res$gene      <- rownames(res)
+      res$comparison <- paste0(group2, "_vs_", group1)
+      res$cell_type  <- ifelse(is.null(cell_type_use), "All", cell_type_use)
+      res$method     <- "edgeR_exactTest"
+      res
+      
+    }, error = function(e) {
+      cat("  ? edgeR exactTest failed : ", e$message, " ? retreat to Wilcoxon")
+      return(NULL)
+    })
+    
+    if (!is.null(results)) return(results)
+    
+    # Fall back to Wilcoxon if edgeR fails again
+    print("  ? Repli : Wilcoxon (FindMarkers)")
+    Idents(sub_obj) <- sub_obj[[condition_col]][, 1]
+    
+    results <- tryCatch({
+      FindMarkers(sub_obj, ident.1 = group2, ident.2 = group1,
+                  test.use = "wilcox", min.pct = 0.10,
+                  logfc.threshold = 0.1, assay = "RNA")
+    }, error = function(e) { NULL })
+    
+    if (is.null(results)) return(NULL)
+    results$gene      <- rownames(results)
+    results$logFC     <- results$avg_log2FC
+    results$FDR       <- results$p_val_adj
+    results$comparison <- paste0(group2, "_vs_", group1)
+    results$cell_type  <- ifelse(is.null(cell_type_use), "All", cell_type_use)
+    results$method     <- "Wilcoxon_fallback"
+  
+    return(results[, c("gene", "avg_log2FC", "pct.1", "pct.2", 
+                      "logFC", "FDR", "comparison", "cell_type", "method")])
+  }
+  
+  # ===========================================================================
+  # CASE 3: 3+ replicates? edgeR QLF (optimal method? Chung et al.)
+  # ===========================================================================
+  cat("  ? Method: edgeR QLF (", n_g1, "+", n_g2, " replicas)")
+  
+  results <- tryCatch({
+    cat("\n--- METADATA VERIFICATION ---")
+    print(sample_meta)
+
+    design <- model.matrix(~ condition, data = sample_meta)
+    cat("\nDesign Matrix (0=CTRL, 1=HME):\n")
+    print(design)
+ 
+    dge    <- DGEList(counts = counts_agg, group = sample_meta$condition)
+    keep   <- filterByExpr(dge)
+    dge    <- dge[keep, ]
+    dge    <- calcNormFactors(dge)
+
+    cat("\n--- VERIFICATION STANDARDIZATION ---")
+    print(dge$samples$norm.factors)
+    
+    design <- model.matrix(~ condition, data = sample_meta)
+    dge    <- estimateDisp(dge, design)
+    fit    <- glmQLFit(dge, design)
+    qlf    <- glmQLFTest(fit, coef = 2)
+    
+    res <- topTags(qlf, n = Inf)$table
+
+    top_degs <- head(topTags(qlf, n=10)$table)
+    print(top_degs)
+
+    res$gene       <- rownames(res)
+    res$comparison <- paste0(group2, "_vs_", group1)
+    res$cell_type  <- ifelse(is.null(cell_type_use), "All", cell_type_use)
+    res$method     <- "edgeR_QLF"
+    res
+    
+  }, error = function(e) {
+    cat("  ? edgeR QLF failed : ", e$message)
+    return(NULL)
+  })
+  
+  return(results)
+}
+
+# ==============================================================================
+# START COMPARISONS
+# ==============================================================================
+
+comparisons <- list(
+  list(g1 = "CTRL", g2 = "HME"),
+  list(g1 = "CTRL", g2 = "TSC"),
+  list(g1 = "CTRL", g2 = "FCD")
+)
+
+deg_results_all <- lapply(comparisons, function(cmp) {
+  run_pseudobulk_DEG(seurat_obj,
+                     group1 = cmp$g1,
+                     group2 = cmp$g2)
+})
+names(deg_results_all) <- c("HME_vs_CTRL", "TSC_vs_CTRL", "FCD_vs_CTRL")
+
+# Check which method was used for each comparison
+for (nm in names(deg_results_all)) {
+  df <- deg_results_all[[nm]]
+  if (!is.null(df)) {
+    cat(nm, " ? method : ", unique(df$method),
+            " | ", sum(df$FDR < 0.05, na.rm = TRUE), " significant genes (FDR < 0.05)")
+  }
+}
+
+# Save
+for (nm in names(deg_results_all)) {
+  if (!is.null(deg_results_all[[nm]])) {
+    write.csv(deg_results_all[[nm]],
+              file.path(out_dir, "tables", paste0("DEG_pseudobulk_", nm, ".csv")),
+              row.names = FALSE)
+  }
+}
+# ==============================================================================
+# 12.3 VOLCANO PLOTS BY COMPARISON
+# Highlighting the MCD genes identified by Chung et al.
+# ==============================================================================
+
+library(ggplot2)
+library(ggrepel)
+
+# MCD genes from the article (Fig. 1e) to be identified
+mcd_genes_paper <- c("MTOR", "PIK3CA", "SLC35A2", "TSC2", "AKT3", "BRAF",
+                      "ATP2A1", "PPFIA4", "FGFR2", "NIPBL", "NPRL3", "RHEB",
+                      "GRIN2C", "RHOA", "RRAGA", "KLHL22", "CASK", "CNR1")
+
+plot_volcano <- function(deg_df, title, fdr_thresh = 0.05, lfc_thresh = 1) {
+  
+plot_volcano
+  
+  if (is.null(deg_df)) return(NULL)
+  
+  deg_df <- deg_df %>%
+    mutate(
+      signif    = FDR < fdr_thresh & abs(logFC) > lfc_thresh,
+      direction = case_when(
+        FDR < fdr_thresh & logFC >  lfc_thresh ~ "Up",
+        FDR < fdr_thresh & logFC < -lfc_thresh ~ "Down",
+        TRUE ~ "NS"
+      ),
+      label = ifelse(gene %in% mcd_genes_paper & signif, gene, NA)
+    )
+  
+  n_up   <- sum(deg_df$direction == "Up",   na.rm = TRUE)
+  n_down <- sum(deg_df$direction == "Down",  na.rm = TRUE)
+  
+  ggplot(deg_df, aes(x = logFC, y = -log10(FDR), color = direction)) +
+    geom_point(alpha = 0.4, size = 0.8) +
+    geom_text_repel(aes(label = label), size = 3, max.overlaps = 20,
+                    color = "black", fontface = "bold") +
+    scale_color_manual(values = c("Up" = "#E41A1C", "Down" = "#377EB8", "NS" = "grey70")) +
+    geom_vline(xintercept = c(-lfc_thresh, lfc_thresh), linetype = "dashed", color = "grey40") +
+    geom_hline(yintercept = -log10(fdr_thresh),          linetype = "dashed", color = "grey40") +
+    theme_minimal(base_size = 12) +
+    labs(
+      title    = title,
+      subtitle = paste0("? ", n_up, " genes | ? ", n_down, " genes",
+                        " | FDR < ", fdr_thresh, ", |logFC| > ", lfc_thresh),
+      x        = "log2 Fold Change",
+      y        = "-log10(FDR)",
+      color    = "Direction"
+    )
+}
+
+# Generate and save volcanoes
+for (nm in names(deg_results_all)) {
+  p_volc <- plot_volcano(deg_results_all[[nm]], title = paste("Volcano :", nm))
+  if (!is.null(p_volc)) {
+    ggsave(file.path(out_dir, "plots", paste0("volcano_", nm, ".png")),
+           p_volc, width = 9, height = 7, bg = "white")
+   
+     p_volc
+  }
+}
+
+# ==============================================================================
+# ANALYSIS BY SPECIFIC CELL TYPE
+# Reproduced from Extended Data Fig. 10b by Chung et al.:
+# DEG in the Ast, ExN, OPC, and OD cell lines
+# ==============================================================================
+
+cell_types_of_interest <- c("ExN", "Ast", "InN", "OPC", "OD", "MG")
+
+# Filter for cell types that are actually present
+cell_types_present <- cell_types_of_interest[
+  cell_types_of_interest %in% unique(seurat_obj$cell_type_paper)
+]
+cat("Types cellulaires analysés : ", paste(cell_types_present, collapse = ", "))
+
+# Run the analysis for HME vs. CTRL in each cell type
+deg_by_celltype <- lapply(cell_types_present, function(ct) {
+  run_pseudobulk_DEG(
+    seurat_obj,
+    group1        = "CTRL",
+    group2        = "HME",
+    cell_type_use = ct,
+    min_cells     = 15
+  )
+})
+names(deg_by_celltype) <- cell_types_present
+
+# Save
+for (ct in names(deg_by_celltype)) {
+  if (!is.null(deg_by_celltype[[ct]])) {
+    write.csv(deg_by_celltype[[ct]],
+              file.path(out_dir, "tables", paste0("DEG_HME_vs_CTRL_", ct, ".csv")),
+              row.names = FALSE)
+  }
+}
+
+# Visualization: number of DEGs by cell type (similar to Extended Data Fig. 10b)
+deg_summary <- lapply(names(deg_by_celltype), function(ct) {
+  df <- deg_by_celltype[[ct]]
+  if (is.null(df)) return(NULL)
+  data.frame(
+    cell_type = ct,
+    n_up      = sum(df$FDR < 0.05 & df$logFC > 0.25,  na.rm = TRUE), # Au lieu de > 1
+    n_down    = sum(df$FDR < 0.05 & df$logFC < -0.25, na.rm = TRUE)  # Au lieu de < -1
+  )
+}) %>% bind_rows()
+
+p_deg_summary <- deg_summary %>%
+  tidyr::pivot_longer(cols = c("n_up", "n_down"),
+                      names_to = "direction", values_to = "n") %>%
+  mutate(n = ifelse(direction == "n_down", -n, n),
+         direction = ifelse(direction == "n_up", "Up-regulated", "Down-regulated")) %>%
+  ggplot(aes(x = cell_type, y = n, fill = direction)) +
+  geom_bar(stat = "identity") +
+  scale_fill_manual(values = c("Up-regulated" = "#E41A1C", "Down-regulated" = "#377EB8")) +
+  theme_minimal() +
+  labs(title = "Number of DEGs in HME vs. CTRL by cell type",
+       subtitle = "FDR < 0.05, |logFC| > 1 ? Analogy Extended Data Fig. 10b",
+       x = "Cell type", y = "Number of genes") +
+  geom_hline(yintercept = 0, color = "black")
+
+ggsave(file.path(out_dir, "plots", "DEG_summary_by_celltype.png"),
+       p_deg_summary, width = 10, height = 6, bg = "white")
+p_deg_summary
+
+# ==============================================================================
+# OVERLAP WITH THE MCD GENES IDENTIFIED BY CHUNG ET AL.
+# Reproduced from Extended Data Fig. 10a (Venn diagram)
+# ==============================================================================
+
+library(ggvenn)
+
+# Complete MCD genes from the article (Fig. 1e, 69 genes + 6 new ones = 75)
+mcd_75_genes <- c(
+  "MTOR", "PIK3CA", "SLC35A2", "TSC2", "AKT3", "BRAF",
+  "ATP2A1", "PPFIA4", "FGFR2", "NIPBL", "NPRL3", "RHEB",
+  "GRIN2C", "RHOA", "RRAGA", "KLHL22", "CASK",
+  "RYR2", "RYR3", "PSEN2", "TTN", "UTRN",
+  "NUP214", "PRR14", "PCNT", "SRCAP", "ASH1L", "TRIP12", "MED13",
+  "ZNF423", "ZNF335", "VSIG4", "USP6", "SYTL3", "SRCAP",
+  "SPTA1", "SLC24A2", "SARM1", "RYR3", "RELN",
+  "PPP2R5D", "PPM1F", "PIK3R3", "PGBD2", "PCNT",
+  "NUP214", "NRDC", "NFAT5", "N4BP2L2", "MED13", "MAPK9",
+  "LRP11", "KLHL22", "KIF26B", "KIF23", "IRF8", "HIP1", "HEPH",
+  "GPC4", "FBXL12", "FAM161B", "EYA1", "EPG5",
+  "EIF4G1", "DNAJA3", "CSMD3", "CELSR2", "CELSR1",
+  "CANT1", "C9orf3", "ASH1L", "ARHGEF37",
+  "NAV2", "EEF2", "NF1", "KRAS", "PTPN11"
+)
+
+# Retrieve the significant DEGs from each comparison
+deg_hme <- deg_results_all$HME_vs_CTRL
+deg_tsc <- deg_results_all$TSC_vs_CTRL
+deg_fcd <- deg_results_all$FCD_vs_CTRL
+
+# Common filtering function to ensure fairness
+filter_deg <- function(df, col_logfc = "avg_log2FC", col_pct_diff = NULL) {
+  if (is.null(col_pct_diff)) {
+    # For edgeR (HME/TSC), we filter only on logFC and FDR
+    df %>% filter(FDR < 0.05, abs(!!sym(col_logfc)) > 1) 
+  } else {
+    # For Wilcoxon (FCD), add the percentage filter
+    df %>% filter(FDR < 0.05, !!sym(col_logfc) > 0.5 | !!sym(col_logfc) < -0.5, 
+                  (!!sym(col_pct_diff)) > 0.2)
+  }
+}
+
+# 1. HME & TSC (edgeR) -> We only keep logFC and FDR
+sig_hme <- deg_results_all$HME_vs_CTRL %>% 
+  filter(FDR < 0.05, abs(logFC) > 1) %>% pull(gene)
+
+sig_tsc <- deg_results_all$TSC_vs_CTRL %>% 
+  filter(FDR < 0.05, abs(logFC) > 1) %>% pull(gene)
+
+# 2. FCD (Wilcoxon) -> We filter based on logFC AND the percentage difference
+sig_fcd <- deg_results_all$FCD_vs_CTRL %>% 
+  filter(FDR < 0.05, 
+         avg_log2FC > 0.5 | avg_log2FC < -0.5, 
+         pct.1 - pct.2 > 0.2) %>% # Calcul direct ici
+  pull(gene)
+
+# Checking lengths for debugging
+cat("HME:", length(sig_hme), "genes\n")
+cat("TSC:", length(sig_tsc), "genes\n")
+cat("FCD:", length(sig_fcd), "genes (strictly filtered)\n")
+
+# 3. Intersection with MCD genes
+overlap_hme <- intersect(sig_hme, mcd_75_genes)
+overlap_tsc <- intersect(sig_tsc, mcd_75_genes)
+overlap_fcd <- intersect(sig_fcd, mcd_75_genes)
+
+cat("\n=== MCD Overlap ===")
+cat("HME:", length(overlap_hme), "| TSC:", length(overlap_tsc), "| FCD:", length(overlap_fcd))
+
+# Venn diagram (similar to Extended Data Fig. 10a)
+top_hme <- head(deg_results_all$HME_vs_CTRL[order(deg_results_all$HME_vs_CTRL$FDR), ], 100)$gene
+top_tsc <- head(deg_results_all$TSC_vs_CTRL[order(deg_results_all$TSC_vs_CTRL$FDR), ], 100)$gene
+top_fcd <- head(deg_results_all$FCD_vs_CTRL[order(deg_results_all$FCD_vs_CTRL$FDR), ], 100)$gene
+
+# We create a new list for the graph
+venn_list_clean <- list(
+  HME_DEGs = top_hme,
+  TSC_DEGs = top_tsc,
+  FCD_DEGs = top_fcd,
+  MCD_genes_Chung = mcd_75_genes
+)
+
+p_venn <- ggvenn(
+  venn_list_clean,
+  fill_color = c("#E41A1C", "#4DAF4A", "#377EB8", "#FF7F00"),
+  stroke_size = 0.5,
+  set_name_size = 4
+) + ggtitle("Overlap between DEGs and MCD genes (Chung et al., as shown in Fig. 10a)")
+
+ggsave(file.path(out_dir, "plots", "venn_overlap_MCD_genes.png"),
+       p_venn, width = 10, height = 8, bg = "white")
+p_venn
+grid::grid.newpage()
+
+# ==============================================================================
+# HEATMAP OF mTOR AND CNR1 SCORES BY CONDITION AND CELL TYPE
+# Summary of analyses 10, 11, and 12
+# ==============================================================================
+
+# Calculate the average of AUCell scores by (condition × cell type)
+score_summary <- seurat_obj@meta.data %>%
+  filter(!is.na(AUC_mTOR) & !is.na(AUC_CNR1)) %>%
+  group_by(condition, cell_type_paper) %>%
+  summarise(
+    mean_mTOR = mean(AUC_mTOR, na.rm = TRUE),
+    mean_CNR1 = mean(AUC_CNR1, na.rm = TRUE),
+    n_cells   = n(),
+    .groups   = "drop"
+  ) %>%
+  filter(n_cells >= 10)
+
+# Cleaning & z-score by cell type for ALL relevant AUCell pathways
+cols_pathway <- c("mean_mTOR", "mean_CNR1")
+
+score_clean <- score_summary %>%
+  filter(if_all(all_of(cols_pathway), ~ !is.na(.))) %>%
+  group_by(cell_type_paper) %>%
+  mutate(across(all_of(cols_pathway), scale)) %>%
+  ungroup()
+
+# Heatmap mTOR
+mat_mtor <- score_clean %>%
+  select(condition, cell_type_paper, mean_mTOR) %>%
+  tidyr::pivot_wider(names_from = condition, values_from = mean_mTOR) %>%
+  tibble::column_to_rownames("cell_type_paper") %>%
+  as.matrix()
+
+mat_mtor
+
+# Remove rows containing NA or Inf
+mat_clean <- mat_mtor[complete.cases(mat_mtor), ]
+mat_clean <- mat_clean[is.finite(rowSums(mat_clean)), ]
+
+# Remove rows where all values are identical (variance = 
+mat_clean <- mat_clean[apply(mat_clean, 1, var) != 0, ]
+
+library(pheatmap)
+p_heat_mtor <- pheatmap(
+  mat_clean,
+  scale        = "row",
+  cluster_rows = TRUE,
+  cluster_cols = FALSE,
+  color        = colorRampPalette(c("blue", "white", "red"))(50),
+  main         = "Average mTOR score by cell type and condition",
+  silent       = TRUE
+)
+
+p_heat_mtor
+
+ggsave(file.path(out_dir, "plots", "heatmap_mTOR_condition_celltype.png"),
+       p_heat_mtor, width = 8, height = 8, bg = "white")
+
+
+
+# Heatmap CNR1
+mat_cnr1 <- score_clean %>%
+  select(condition, cell_type_paper, mean_CNR1) %>%
+  tidyr::pivot_wider(names_from = condition, values_from = mean_CNR1) %>%
+  tibble::column_to_rownames("cell_type_paper") %>%
+  as.matrix()
+
+# Remove rows containing NA or Inf
+mat_clean2 <- mat_cnr1[complete.cases(mat_cnr1), ]
+mat_clean2 <- mat_clean2[is.finite(rowSums(mat_clean2)), ]
+
+# Remove rows where all values are identical (variance = 0)
+mat_clean2 <- mat_clean2[apply(mat_clean2, 1, var) != 0, ]
+
+p_heat_cnr1 <- pheatmap(
+  mat_clean2,
+  scale        = "row",
+  cluster_rows = TRUE,
+  cluster_cols = FALSE,
+  color        = colorRampPalette(c("blue", "white", "darkgreen"))(50),
+  main         = "Average CNR1 score by cell type and condition",
+  silent       = TRUE,
+  display_numbers = TRUE,
+  fontsize_number = 14,
+  number_format = "%.2f"
+)
+
+ggsave(file.path(out_dir, "plots", "heatmap_CNR1_condition_celltype.png"),
+       p_heat_cnr1, width = 8, height = 8, bg = "white")
+
+p_heat_cnr1
+
+grid::grid.newpage()
+p_heat_mtor
+grid::grid.newpage()
+p_heat_cnr1
+
+```
+
+```{r}
+# ==============================================================================
+# RE-RUN COMPARISONS BETWEEN ALL CONDITIONS
+# ==============================================================================
+
+# List of ALL possible pairwise comparisons
+comparisons <- list(
+
+  list(g1 = "CTRL", g2 = "HME"),
+  list(g1 = "CTRL", g2 = "TSC"),
+  list(g1 = "CTRL", g2 = "FCD"),
+  
+  # new !
+  list(g1 = "HME", g2 = "TSC"), 
+  list(g1 = "HME", g2 = "FCD"), 
+  list(g1 = "TSC", g2 = "FCD")  
+)
+
+# Run the pipeline for each comparison
+deg_results_all <- lapply(comparisons, function(cmp) {
+  run_pseudobulk_DEG(
+    seurat_obj,
+    group1 = cmp$g1,
+    group2 = cmp$g2
+  )
+})
+
+# Assigning descriptive names to results (e.g., “HME_vs_TSC”)
+names(deg_results_all) <- sapply(comparisons, function(x) paste0(x$g2, "_vs_", x$g1))
+
+# Displaying a summary of the methods used
+for (nm in names(deg_results_all)) {
+  df <- deg_results_all[[nm]]
+  if (!is.null(df)) {
+    cat(nm, " | method : ", unique(df$method), 
+        " | ", sum(df$FDR < 0.05, na.rm = TRUE), " significant genes\n")
+  } else {
+    cat(nm, " | Failure or no data\n")
+  }
+}
+
+# Saving Results (CSV)
+for (nm in names(deg_results_all)) {
+  if (!is.null(deg_results_all[[nm]])) {
+    write.csv(
+      deg_results_all[[nm]], 
+      file.path(out_dir, "tables", paste0("DEG_pseudobulk_", nm, ".csv")), 
+      row.names = FALSE
+    )
+  }
+}
+
+
+
+# ==============================================================================
+# ANALYSIS OF COMMON SIGNATURES (CORE SIGNATURE)
+# ==============================================================================
+
+cat("\n=== EXTRACTION OF THE MCD COMMON SIGNATURE ===")
+
+# --- A. Extraction of lists of significant genes for each disease vs. CTRL ---
+# A strict threshold is used: FDR < 0.05 and |logFC| > 1 (2-fold change in expression)
+
+sig_hme <- deg_results_all$HME_vs_CTRL %>% 
+  filter(FDR < 0.05, abs(logFC) > 1) %>% pull(gene)
+
+sig_tsc <- deg_results_all$TSC_vs_CTRL %>% 
+  filter(FDR < 0.05, abs(logFC) > 1) %>% pull(gene)
+
+# For FCD (Wilcoxon), we verify that the logFC column actually exists (standardized by our function)
+sig_fcd <- deg_results_all$FCD_vs_CTRL %>% 
+  filter(FDR < 0.05, abs(logFC) > 1) %>% pull(gene)
+
+# --- B. Intersection: Genes Common to All Three Diseases ---
+common_genes <- intersect(sig_hme, intersect(sig_tsc, sig_fcd))
+
+cat("\nNumber of shared genes (FDR<0.05 & |logFC|>1) :", length(common_genes), "\n")
+
+if(length(common_genes) > 0) {
+  
+  # --- C. Selecting the 20 most significant genes ---
+  # We create a dataframe to calculate the average logFC across the three comparisons
+  
+  # Retrieve the logFCs for each comparison
+  hme_data <- deg_results_all$HME_vs_CTRL %>% filter(gene %in% common_genes) %>% select(gene, logFC)
+  tsc_data <- deg_results_all$TSC_vs_CTRL %>% filter(gene %in% common_genes) %>% select(gene, logFC)
+  fcd_data <- deg_results_all$FCD_vs_CTRL %>% filter(gene %in% common_genes) %>% select(gene, logFC)
+  
+  # Merge data
+  heatmap_df <- merge(hme_data, tsc_data, by = "gene")
+  heatmap_df <- merge(heatmap_df, fcd_data, by = "gene")
+  
+  # Rename the columns for better readability
+  colnames(heatmap_df) <- c("Gene", "HME_vs_CTRL", "TSC_vs_CTRL", "FCD_vs_CTRL")
+  
+  # Calculate a “strength” metric (average of the absolute values of logFC)
+  heatmap_df$avg_abs_logfc <- rowMeans(heatmap_df[, -1], na.rm = TRUE)
+  
+  # Sort and keep the top 20
+  top_genes <- head(heatmap_df[order(-heatmap_df$avg_abs_logfc), ], 20)$Gene
+  
+  cat("Top 20 genes selected for the heatmap :\n")
+  print(top_genes)
+  
+  # --- D. Preparing the matrix for the heatmap ---
+  # We keep only the logFC values for the top 20
+  final_mat <- as.matrix(heatmap_df %>% filter(Gene %in% top_genes) %>% select(-Gene))
+  rownames(final_mat) <- heatmap_df$Gene[match(top_genes, heatmap_df$Gene)]
+  
+  # --- E. Visualization ---
+  p_heatmap_common <- pheatmap(
+    final_mat,
+    scale = "row", 
+    cluster_rows = TRUE,
+    cluster_cols = FALSE,
+    color = colorRampPalette(c("blue", "white", "red"))(100),
+    main = "Common Transcriptomic Signature MCD\n(Top 20 shared DEGs in HME, TSC, and FCD)",
+    fontsize_row = 8,
+    fontsize_col = 10
+  )
+  
+  ggsave(file.path(out_dir, "plots", "heatmap_common_signature_MCD.png"), 
+         p_heatmap_common, width = 12, height = 8, bg = "white")
+         
+} else {
+  cat("No common genes were found using these strict thresholds.\n")
+}
+
+# ==============================================================================
+# ANALYSIS OF SPECIFIC DIFFERENCES (HME vs. TSC)
+# ==============================================================================
+
+cat("\n=== ANALYSIS OF SPECIFIC SIGNATURES (TSC vs HME) ===")
+
+# We look at the genes that are upregulated in TSC but downregulated in HME (or vice versa)
+diff_tsc_hme <- deg_results_all$TSC_vs_HME %>% 
+  filter(FDR < 0.05, abs(logFC) > 1) %>% 
+  arrange(desc(logFC))
+
+cat("Top 5 gènes spécifiques TSC (vs HME) :\n")
+print(head(diff_tsc_hme$gene, 5))
+
+```
+
+------------------------------------------------------------------------
+
+# CNR1 (continued)
+
+```         
+```
+
+\# CNR1 ANALYSIS IN DYSPLASTIC CELLS
+
+```{r}
+# ============================================================
+# A Quick Look at Key Columns
+# ============================================================
+
+so_chung <- seurat_obj
+
+cat("=== CELL TYPES (authors' notes) ===\n")
+print(table(so_chung$cell_type_paper))
+
+cat("\n=== DISTRIBUTION BY CONDITION ===\n")
+print(table(so_chung$cell_type_paper, so_chung$condition))
+
+cat("\n=== AUC_CNR1 calculated ===\n")
+summary(so_chung$AUC_CNR1)
+
+cat("\n=== Calculated AUC_mTOR ===\n")
+summary(so_chung$AUC_mTOR)
+
+# ============================================================
+# CNR1 ANALYSIS IN DYSPLASTIC CELLS
+# ============================================================
+DefaultAssay(so_chung) <- "RNA"
+
+# Raw CNR1 expression
+cnr1_counts <- GetAssayData(so_chung, layer = "counts")["CNR1", ]
+
+# Complete dataframe
+cnr1_df <- so_chung@meta.data %>%
+  dplyr::mutate(
+    cnr1_counts = as.numeric(cnr1_counts),
+    cnr1_binary = cnr1_counts > 0,
+    AUC_CNR1    = AUC_CNR1,
+    AUC_mTOR    = AUC_mTOR
+  )
+
+# Stats by cell type AND condition
+cnr1_stats <- cnr1_df %>%
+  dplyr::group_by(cell_type_paper, condition) %>%
+  dplyr::summarise(
+    n              = dplyr::n(),
+    pct_CNR1       = mean(cnr1_binary) * 100,
+    mean_AUC_CNR1  = mean(AUC_CNR1),
+    mean_AUC_mTOR  = mean(AUC_mTOR),
+    .groups = "drop"
+  ) %>%
+  dplyr::arrange(cell_type_paper, condition)
+
+cat("\n=== CNR1 BY CELL TYPE AND CONDITION ===\n")
+print(cnr1_stats, n = 70)
+
+# ============================================================
+# FOCUS: Dysplastic cells (ExN-L, Ast-L, OPC-L, OD-L)
+# ============================================================
+dysplastic_types <- grep("-L|^U$", 
+                         unique(so_chung$cell_type_paper), 
+                         value = TRUE)
+cat("\nIdentified dysplastic types :\n")
+print(dysplastic_types)
+
+cnr1_dysp <- cnr1_df %>%
+  dplyr::filter(cell_type_paper %in% dysplastic_types | 
+                cell_type_paper %in% c("ExN1","ExN2","ExN3")) %>%
+  dplyr::group_by(cell_type_paper, condition) %>%
+  dplyr::summarise(
+    n             = dplyr::n(),
+    pct_CNR1      = mean(cnr1_binary) * 100,
+    mean_AUC_CNR1 = mean(AUC_CNR1),
+    .groups = "drop"
+  )
+
+cat("\n=== CNR1 : Normal ExN vs. dysplastic ExN ===\n")
+print(cnr1_dysp)
+
+# Compare CNR1 expression across cell types in the paper
+cnr1_1 <- VlnPlot(so_chung, 
+        features = "CNR1", 
+        group.by = "final_annotation", 
+        pt.size = 0) + 
+  NoLegend() +
+  ggtitle("CNR1 expression by cluster (Author labels)")
+
+cnr1_1
+
+# See where CNR1-expressing cells are located
+cnr1_2 <- FeaturePlot(so_chung, features = "CNR1", order = TRUE)
+
+cnr1_2
+
+Idents(so_chung) <- "cell_type_paper"
+
+markers_CNR1 <- FindMarkers(so_chung, 
+                            ident.1 = "ExN-L1", 
+                            ident.2 = "ExN1", 
+                            features = "CNR1")
+
+# Compare ALL dysplastic neurons at once with healthy ones:
+cells_malades <- which(grepl("-L", so_chung$final_annotation) & grepl("Ex", so_chung$final_annotation))
+cells_saines  <- which(!grepl("-L", so_chung$final_annotation) & grepl("Ex", so_chung$final_annotation))
+
+# You can also do this via Idents
+markers_CNR1_global <- FindMarkers(so_chung, 
+                                   ident.1 = unique(grep("-L", levels(as.factor(so_chung$final_annotation)), value = TRUE)),
+                                   features = "CNR1")
+
+print(markers_CNR1)
+
+# Calculate the average value of CNR1
+mean_malade <- mean(FetchData(so_chung, vars = "CNR1")[cells_malades, ])
+mean_saine <- mean(FetchData(so_chung, vars = "CNR1")[cells_saines, ])
+
+# Create a small table for comparison
+df_compare <- data.frame(
+  Condition = c("Dysplastic (-L)", "Healthy"),
+  Expression_Moyenne = c(mean_malade, mean_saine)
+)
+print(df_compare)
+```
+
+```{r}
+# ==============================================================================
+# ADDITIONAL SECTION: VERIFICATION OF CNR1-SPECIFIC CELLULAR REGULATION
+# MODIFIED TO INCLUDE DYSPLASTIC POPULATIONS (-L)
+# ==============================================================================
+
+# 1. Definition of target cell types (ADD -L HERE)
+target_cell_types <- c(
+  "ExN2", "OPC", "InN1", "InN2",
+  "ExN-L1", "ExN-L2",
+  "OPC-L1", "OPC-L2"
+)
+
+# 2. Extraction of AUCell CNR1 scores for these populations
+cnr1_analysis_df <- seurat_obj@meta.data %>%
+  filter(cell_type_paper %in% target_cell_types, 
+         condition != "Unknown", 
+         !is.na(AUC_CNR1)) %>%
+  select(condition, cell_type_paper, AUC_CNR1)
+
+# 3. Descriptive statistics by cell type and condition
+cnr1_summary <- cnr1_analysis_df %>%
+  group_by(cell_type_paper, condition) %>%
+  summarise(
+    n_cells = n(),
+    mean_AUC = mean(AUC_CNR1, na.rm = TRUE),
+    median_AUC = median(AUC_CNR1, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  filter(n_cells >= 5) # Minimum required for reliable statistics
+
+cat("\n=== CNR1 STATISTICS BY CELL TYPE AND CONDITION (INCL. -L) ===\n")
+print(cnr1_summary)
+
+#4. Statistical test: Wilcoxon vs. CTRL by cell type (BH correction)
+cnr1_stats_test <- lapply(target_cell_types, function(ct) {
+  subset_df <- seurat_obj@meta.data %>%
+    filter(cell_type_paper == ct, condition != "Unknown", !is.na(AUC_CNR1))
+  
+  if(nrow(subset_df) < 5) return(NULL)
+  
+  ctrl_vals <- subset_df$AUC_CNR1[subset_df$condition == "CTRL"]
+  
+  results <- lapply(setdiff(unique(subset_df$condition), "CTRL"), function(cond) {
+    cond_vals <- subset_df$AUC_CNR1[subset_df$condition == cond]
+    test_res <- tryCatch(
+      wilcox.test(cond_vals, ctrl_vals, alternative = "two.sided"), 
+      error = function(e) NULL
+    )
+    data.frame(
+      condition = cond,
+      p_value = ifelse(is.null(test_res), NA, test_res$p.value),
+      adj_p_value = ifelse(is.null(test_res), NA, p.adjust(test_res$p.value, method = "BH")),
+      mean_diff = ifelse(is.null(test_res), NA, mean(cond_vals) - mean(ctrl_vals))
+    )
+  }) %>% bind_rows()
+  
+  data.frame(cell_type = ct, results)
+}) %>% bind_rows()
+
+cat("\n=== STATISTICAL TESTS: CNR1 vs. CTRL (Wilcoxon + BH) ===\n")
+print(cnr1_stats_test)
+
+# Saving Results
+write.csv(cnr1_summary, file.path(out_dir, "tables", "CNR1_AUCell_summary_by_celltype_with_L.csv"), row.names = FALSE)
+write.csv(cnr1_stats_test, file.path(out_dir, "tables", "CNR1_Wilcoxon_vs_CTRL_pvalues_with_L.csv"), row.names = FALSE)
+
+# ==============================================================================
+# VISUALIZATIONS (UPDATE TO DISPLAY THE -L)
+# ==============================================================================
+
+# A. Violin plots faceted by cell type (the -L cells will have their own facets)
+p_cnr1_violin <- ggplot(cnr1_analysis_df, aes(x = condition, y = AUC_CNR1, fill = condition)) +
+  geom_violin(trim = FALSE, alpha = 0.6) +
+  geom_boxplot(width = 0.1, alpha = 0.3) +
+  facet_wrap(~ cell_type_paper, scales = "free_y") + 
+  theme_minimal() +
+  labs(title = "Distribution of the CNR1 score (AUCell) by cell type and condition",
+       x = "", y = "Score AUCell CNR1") +
+  scale_fill_viridis_d(option = "plasma")
+
+ggsave(file.path(out_dir, "plots", "CNR1_AUCell_violin_facet_with_L.png"), p_cnr1_violin, width = 14, height = 8)
+p_cnr1_violin
+
+# B. Heatmap of averages (will include lines for -L)
+cnr1_heatmat <- cnr1_summary %>%
+  select(cell_type_paper, condition, mean_AUC) %>%
+  tidyr::pivot_wider(names_from = condition, values_from = mean_AUC) %>%
+  tibble::column_to_rownames("cell_type_paper") %>%
+  as.matrix()
+
+# B. Heatmap of averages (will include lines for -L)
+cnr1_heatmat <- cnr1_summary %>%
+  select(cell_type_paper, condition, mean_AUC) %>%
+  tidyr::pivot_wider(names_from = condition, values_from = mean_AUC) %>%
+  tibble::column_to_rownames("cell_type_paper") %>%
+  as.matrix()
+
+cnr1_heatmat <- cnr1_heatmat[complete.cases(cnr1_heatmat), ] 
+
+p_cnr1_heat <- pheatmap(cnr1_heatmat,
+                        scale = "row",
+                        cluster_rows = TRUE,
+                        cluster_cols = FALSE,
+                        color = colorRampPalette(c("blue", "white", "red"))(50),
+                        main = "Mean CNR1 score by cell type and condition (INCL. -L)")
+
+ggsave(file.path(out_dir, "plots", "heatmap_CNR1_celltype_condition_with_L.png"), p_cnr1_heat, width = 8, height = 6)
+p_cnr1_heat
+
+
+# C. Bar chart showing direction vs. CTRL (Up/Down control)
+# Here, we will see if ExN-L1 is “Down” while ExN2 is stable or “Up”
+cnr1_direction <- cnr1_summary %>%
+  group_by(cell_type_paper) %>%
+  mutate(
+    # Calculate the average of the CTRL values. 
+    # If no rows are CTRL, mean() will naturally return NaN or NA.
+    ctrl_mean = mean(mean_AUC[condition == "CTRL"], na.rm = TRUE)
+  ) %>%
+  ungroup() %>%
+  # We filter after applying the average CTRL everywhere
+  filter(condition != "CTRL") %>%
+  mutate(
+    delta_vs_CTRL = mean_AUC - ctrl_mean,
+    direction = if_else(delta_vs_CTRL > 0, "Up", "Down")
+  )
+
+# Plotting the graph (ggplot will automatically ignore NA values)
+p_cnr1_direction <- ggplot(cnr1_direction, aes(x = cell_type_paper, y = delta_vs_CTRL, fill = direction)) +
+  geom_col() +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  theme_minimal() +
+  labs(title = "Change in CNR1 vs. CTRL scores by cell type (INCL. -L)",
+       x = "", y = "Difference in AUCell scores (Condition - CTRL)") +
+  scale_fill_manual(values = c("Up" = "#E41A1C", "Down" = "#377EB8"))
+
+ggsave(file.path(out_dir, "plots", "CNR1_direction_vs_CTRL_with_L.png"), p_cnr1_direction, width = 12, height = 6)
+p_cnr1_direction
+
+
+
+```
+
+```{r}
+# ==============================================================================
+# SECTION 14: COMPARATIVE ANALYSIS OF CNR1 - SUPPLEMENTARY FIGURE 5B (CHUNG ET AL.)
+# ==============================================================================
+# Objective: To understand why the analysis shows a reduction in CNR1 
+# in dysplastic cells, whereas Chung et al. report different results
+# depending on cell type
+
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(patchwork)
+
+# ==============================================================================
+# SECTION: INCLUSION OF DYSPLASIC POPULATIONS (-L) IN THE CNR1 ANALYSIS
+# ==============================================================================
+
+# 1. CELL REGROUPING (Including the -L cells)
+seurat_obj$type_cell_detailed <- dplyr::case_when(
+  seurat_obj$cell_type_paper %in% c("ExN1", "ExN2", "ExN3") ~ "ExN_Normal",
+  seurat_obj$cell_type_paper %in% c("ExN-L1", "ExN-L2")     ~ "ExN_Dysplasique",
+  
+  seurat_obj$cell_type_paper %in% c("InN1", "InN2")         ~ "InN_Normal",
+  
+  seurat_obj$cell_type_paper %in% c("OPC", "OPC-L1", "OPC-L2") ~ "OPC_Progenitor",
+  
+  seurat_obj$cell_type_paper %in% c("Ast", "Ast-L1", "Ast-L2", "Ast-L3") ~ "Astrocyte_Dysplasique",
+  
+  seurat_obj$cell_type_paper %in% c("OD", "OD-L")           ~ "Oligo_Mature",
+  
+  seurat_obj$cell_type_paper == "MG"                        ~ "Microglie",
+  TRUE                                                      ~ "Autre"
+)
+
+# 2. CALCULATING AVERAGES BY GROUP AND CONDITION
+cnr1_summary_detailed <- seurat_obj@meta.data %>%
+  filter(!is.na(AUC_CNR1), condition != "Unknown") %>%
+  group_by(type_cell_detailed, condition) %>%
+  summarise(
+    mean_AUC = mean(AUC_CNR1, na.rm = TRUE),
+    n_cells  = n(),
+    .groups  = "drop"
+  ) %>%
+  filter(n_cells >= 5)
+
+print(cnr1_summary_detailed, n=30)
+
+# 3. CALCULATING RATIOS (MCD vs CTRL)
+# We pivot the data to create a column for each condition, then calculate the ratio
+
+# 1. Preparing the table (One row per cell type)
+cnr1_ratios_detailed <- cnr1_summary_detailed %>%
+  pivot_wider(
+    names_from   = condition, 
+    values_from  = mean_AUC
+  ) %>%
+  # We ensure there is only one row per cell type to avoid duplicates
+  group_by(type_cell_detailed) %>%
+  summarise(
+    CTRL = mean(CTRL, na.rm = TRUE),
+    FCD  = mean(FCD, na.rm = TRUE),
+    HME  = mean(HME, na.rm = TRUE),
+    TSC  = mean(TSC, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  # 2. Calculating ratios explicitly
+  # Create a temporary dataframe for the long pivot
+  tidyr::pivot_longer(
+    cols = c(FCD, HME, TSC),
+    names_to   = "Comparison",
+    values_to  = "MCD_Value"
+  ) %>%
+  # 3. Calculating the final ratio: MCD / CTRL
+  mutate(
+    Ratio = MCD_Value / CTRL,
+    Comparison = factor(Comparison, levels = c("FCD", "HME", "TSC")) # Force the order
+  ) %>%
+  #4. Cleaning the NA (if a condition is missing for a cell type)
+  filter(!is.na(Ratio))
+
+# --- CRITICAL REVIEW ---
+print("=== RATIO VERIFICATION TEST ===")
+print(head(cnr1_ratios_detailed))
+
+# ==============================================================================
+# FINAL CHART 
+# ==============================================================================
+
+# Defining the palette
+my_colors <- c("FCD" = "#E41A1C", "HME" = "#377EB8", "TSC" = "#4DAF4A")
+
+p_cnr1_with_L <- ggplot(cnr1_ratios_detailed, aes(x = type_cell_detailed, y = Ratio, fill = Comparison)) +
+  
+  geom_col(position = position_dodge(width = 0.8), width = 0.7) + 
+  
+  geom_hline(yintercept = 1, linetype = "dashed", color = "red", linewidth = 0.8) + 
+
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+  scale_fill_manual(values = my_colors) +
+  
+  theme_minimal() +
+  labs(
+    title = "CNR1 expression ratio (MCD vs. CTRL)",
+    subtitle = "Comparison by cell type",
+    x = "Detailed cell type",
+    y = "MCD Ratio / Control",
+    fill = "Condition"
+  ) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "bottom"
+  )
+
+# Display
+print(p_cnr1_with_L)
+
+
+```
